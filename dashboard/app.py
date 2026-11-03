@@ -1,12 +1,16 @@
+import json
 import os
+import uuid
+from pathlib import Path
 
 import pandas as pd
-import psycopg
 import streamlit as st
+from confluent_kafka import Consumer
 from dotenv import load_dotenv
 
 
-load_dotenv()
+ROOT = Path(__file__).resolve().parents[1]
+load_dotenv(ROOT / ".env")
 
 st.set_page_config(
     page_title="Clima em tempo real",
@@ -14,112 +18,163 @@ st.set_page_config(
     layout="wide",
 )
 
+TOPIC_NAME = "clima-eventos"
 LIMITE_EVENTOS = 5000
+CA_FILE = ROOT / "certs" / "ca.pem"
 
 
-def obter_database_url() -> str | None:
-    """Usa Secrets no Streamlit Cloud e .env no desenvolvimento local."""
+def obter_configuracao_kafka() -> dict:
     try:
-        database_url = st.secrets.get("DATABASE_URL")
+        secrets = st.secrets["kafka"]
     except Exception:
-        database_url = None
-    return database_url or os.getenv("DATABASE_URL")
+        secrets = {}
+
+    def valor(secret_key: str, env_key: str, padrao: str = "") -> str:
+        return str(secrets.get(secret_key) or os.getenv(env_key) or padrao)
+
+    ca_location = valor("ca_location", "KAFKA_CA_LOCATION")
+    if not ca_location:
+        ca_location = str(CA_FILE)
+    elif not Path(ca_location).is_absolute():
+        ca_location = str(ROOT / ca_location)
+
+    config = {
+        "bootstrap.servers": valor(
+            "bootstrap_servers", "KAFKA_BOOTSTRAP_SERVERS"
+        ),
+        "security.protocol": "SASL_SSL",
+        "sasl.mechanism": valor(
+            "mechanism", "KAFKA_SASL_MECHANISM", "SCRAM-SHA-256"
+        ),
+        "sasl.username": valor("username", "KAFKA_SASL_USERNAME"),
+        "sasl.password": valor("password", "KAFKA_SASL_PASSWORD"),
+        "ssl.ca.location": ca_location,
+    }
+
+    faltando = [
+        nome
+        for nome, conteudo in config.items()
+        if nome != "security.protocol" and not conteudo
+    ]
+    if faltando:
+        raise RuntimeError(
+            "Faltam configurações Kafka: " + ", ".join(faltando)
+        )
+
+    if not Path(ca_location).is_file():
+        raise RuntimeError(f"Certificado CA não encontrado: {ca_location}")
+
+    return config
 
 
-@st.cache_data(ttl=10, show_spinner=False)
-def carregar_eventos(database_url: str) -> pd.DataFrame:
-    """Busca no máximo 5.000 eventos dos últimos 30 dias."""
-    with psycopg.connect(database_url, connect_timeout=10) as conexao:
-        with conexao.cursor() as cursor:
-            cursor.execute(
-                """
-                SELECT cidade, temperatura, umidade, descricao, coletado_em
-                FROM public.clima_eventos
-                WHERE coletado_em >= now() - interval '30 days'
-                ORDER BY coletado_em DESC
-                LIMIT %s
-                """,
-                (LIMITE_EVENTOS,),
-            )
-            registros = cursor.fetchall()
+def obter_consumer() -> Consumer:
+    if "kafka_consumer" not in st.session_state:
+        config = obter_configuracao_kafka()
+        config.update(
+            {
+                # Cada sessão do dashboard recebe suas próprias mensagens.
+                "group.id": f"streamlit-clima-{uuid.uuid4().hex}",
+                "auto.offset.reset": "earliest",
+                "enable.auto.commit": False,
+            }
+        )
 
-    dados = pd.DataFrame(
-        registros,
-        columns=["cidade", "temperatura", "umidade", "descricao", "coletado_em"],
-    )
-    if dados.empty:
-        return dados
+        consumer = Consumer(config)
+        consumer.subscribe([TOPIC_NAME])
+        st.session_state["kafka_consumer"] = consumer
+        st.session_state["eventos"] = []
 
-    dados["temperatura"] = pd.to_numeric(dados["temperatura"], errors="coerce")
-    dados["umidade"] = pd.to_numeric(dados["umidade"], errors="coerce")
-    dados["horario"] = (
-        pd.to_datetime(dados["coletado_em"], utc=True, errors="coerce")
-        .dt.tz_convert("America/Sao_Paulo")
-    )
-    dados["cidade"] = dados["cidade"].astype("string").str.strip()
-    dados["descricao"] = dados["descricao"].astype("string").str.strip()
-    dados = dados.dropna(
-        subset=["cidade", "temperatura", "umidade", "horario"]
-    )
-    return dados.sort_values("horario", ascending=False)
+    return st.session_state["kafka_consumer"]
+
+
+def ler_novas_mensagens(consumer: Consumer) -> None:
+    eventos = st.session_state["eventos"]
+
+    for _ in range(30):
+        mensagem = consumer.poll(timeout=0.05)
+
+        if mensagem is None:
+            break
+
+        if mensagem.error():
+            st.warning(f"Erro ao ler mensagem Kafka: {mensagem.error()}")
+            continue
+
+        try:
+            evento = json.loads(mensagem.value().decode("utf-8"))
+            eventos.append(evento)
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            st.warning("Uma mensagem inválida foi ignorada.")
+
+    st.session_state["eventos"] = eventos[-LIMITE_EVENTOS:]
 
 
 st.title("🌦️ Clima em tempo real")
-st.caption(
-    "Dados publicados no Kafka, gravados pelo consumer no Supabase "
-    "e atualizados aqui automaticamente."
-)
+st.caption("Leituras recebidas diretamente do tópico Apache Kafka no Aiven.")
 
 
 @st.fragment(run_every="15s")
 def exibir_painel() -> None:
-    database_url = obter_database_url()
-    if not database_url:
-        st.error(
-            "Falta configurar DATABASE_URL em App settings → Secrets. "
-            "Use a URI PostgreSQL do Supabase no formato TOML."
-        )
-        return
-
     try:
-        dados = carregar_eventos(database_url)
+        consumer = obter_consumer()
+        ler_novas_mensagens(consumer)
     except Exception as erro:
-        st.error(
-            "Não consegui consultar public.clima_eventos no Supabase. "
-            "Confira se DATABASE_URL está configurada e se a tabela existe."
-        )
-        st.caption(f"Tipo do erro: {type(erro).__name__}")
+        st.error(f"Não foi possível conectar ao Kafka: {type(erro).__name__}")
+        st.caption(str(erro))
         return
 
-    if dados.empty:
+    eventos = st.session_state["eventos"]
+    if not eventos:
         st.info(
-            "Ainda não há eventos dos últimos 30 dias. "
-            "Inicie o Kafka e o consumer configurado com a mesma DATABASE_URL."
+            "Aguardando mensagens. Confirme que o producer está rodando "
+            "e publicando no tópico clima-eventos."
         )
         return
+
+    dados = pd.DataFrame(eventos)
+
+    colunas_necessarias = {
+        "cidade",
+        "temperatura",
+        "umidade",
+        "descricao",
+        "timestamp",
+    }
+    if not colunas_necessarias.issubset(dados.columns):
+        st.error("As mensagens recebidas não têm o formato esperado.")
+        st.json(eventos[-1])
+        return
+
+    dados["temperatura"] = pd.to_numeric(
+        dados["temperatura"], errors="coerce"
+    )
+    dados["umidade"] = pd.to_numeric(dados["umidade"], errors="coerce")
+    dados["horario"] = (
+        pd.to_datetime(dados["timestamp"], unit="s", utc=True, errors="coerce")
+        .dt.tz_convert("America/Sao_Paulo")
+    )
+    dados = dados.dropna(
+        subset=["cidade", "temperatura", "umidade", "horario"]
+    ).sort_values("horario", ascending=False)
 
     cidades = sorted(dados["cidade"].dropna().unique().tolist())
-    cidades_selecionadas = st.multiselect(
+    selecionadas = st.multiselect(
         "Cidades",
         options=cidades,
         default=cidades,
         key="filtro_cidades",
     )
-    filtrados = dados[dados["cidade"].isin(cidades_selecionadas)].copy()
+    filtrados = dados[dados["cidade"].isin(selecionadas)].copy()
 
     if filtrados.empty:
-        st.warning("Selecione ao menos uma cidade para visualizar os dados.")
+        st.info("Selecione uma cidade para visualizar os dados.")
         return
 
-    leituras_atuais = (
-        filtrados.sort_values("horario", ascending=False)
-        .drop_duplicates(subset="cidade", keep="first")
-        .sort_values("cidade")
-    )
-
+    atuais = filtrados.drop_duplicates(subset="cidade", keep="first")
     st.subheader("Última leitura por cidade")
-    colunas = st.columns(min(len(leituras_atuais), 3))
-    for indice, (_, leitura) in enumerate(leituras_atuais.iterrows()):
+    colunas = st.columns(min(len(atuais), 3))
+
+    for indice, (_, leitura) in enumerate(atuais.iterrows()):
         with colunas[indice % len(colunas)]:
             st.metric(
                 label=str(leitura["cidade"]),
@@ -132,45 +187,50 @@ def exibir_painel() -> None:
             )
 
     st.subheader("Histórico de temperatura")
-    historico_temperatura = filtrados.pivot_table(
+    temperatura = filtrados.pivot_table(
         index="horario",
         columns="cidade",
         values="temperatura",
         aggfunc="mean",
     ).sort_index()
-    st.line_chart(historico_temperatura, y_label="Temperatura (°C)")
+    st.line_chart(temperatura, y_label="Temperatura (°C)")
 
     st.subheader("Histórico de umidade")
-    historico_umidade = filtrados.pivot_table(
+    umidade = filtrados.pivot_table(
         index="horario",
         columns="cidade",
         values="umidade",
         aggfunc="mean",
     ).sort_index()
-    st.line_chart(historico_umidade, y_label="Umidade (%)")
+    st.line_chart(umidade, y_label="Umidade (%)")
 
     st.subheader("Eventos recebidos")
     tabela = filtrados.rename(
         columns={
+            "horario": "Horário (São Paulo)",
             "cidade": "Cidade",
             "temperatura": "Temperatura (°C)",
             "umidade": "Umidade (%)",
             "descricao": "Condição",
-            "horario": "Horário (São Paulo)",
         }
     )
-    tabela = tabela[
-        ["Horário (São Paulo)", "Cidade", "Temperatura (°C)", "Umidade (%)", "Condição"]
-    ]
     st.dataframe(
-        tabela.sort_values("Horário (São Paulo)", ascending=False),
+        tabela[
+            [
+                "Horário (São Paulo)",
+                "Cidade",
+                "Temperatura (°C)",
+                "Umidade (%)",
+                "Condição",
+            ]
+        ],
         use_container_width=True,
         hide_index=True,
     )
 
     st.caption(
-        f"Consulta limitada aos últimos 30 dias e até {LIMITE_EVENTOS:,} eventos. "
-        "Atualização automática a cada 15 segundos."
+        f"Até {LIMITE_EVENTOS:,} mensagens mantidas nesta sessão. "
+        "Atualização a cada 15 segundos."
     )
 
 
