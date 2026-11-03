@@ -19,7 +19,6 @@ if not API_KEY:
     )
 
 TOPIC_NAME = "clima-eventos"
-BOOTSTRAP_SERVERS = "localhost:9092" 
 
 CIDADES = [
     "Sao Paulo",
@@ -30,12 +29,32 @@ CIDADES = [
 MAX_TENTATIVAS = 3
 BACKOFF_BASE = 1.0
 BACKOFF_MAX = 10.0
+INTERVALO = 60
 
-INTERVALO = 60 #Intervalos em segundos a cada coleta
+KAFKA_CONFIG = {
+    "bootstrap.servers": os.getenv("KAFKA_BOOTSTRAP_SERVERS"),
+    "security.protocol": "SASL_SSL",
+    "sasl.mechanism": os.getenv("KAFKA_SASL_MECHANISM"),
+    "sasl.username": os.getenv("KAFKA_SASL_USERNAME"),
+    "sasl.password": os.getenv("KAFKA_SASL_PASSWORD"),
+    "ssl.ca.location": os.getenv("KAFKA_CA_LOCATION"),
+}
 
-producer = confluent_kafka.Producer({
-    "bootstrap.servers": BOOTSTRAP_SERVERS
-})
+campos_obrigatorios = [
+    "bootstrap.servers",
+    "sasl.mechanism",
+    "sasl.username",
+    "sasl.password",
+    "ssl.ca.location",
+]
+
+faltando = [campo for campo in campos_obrigatorios if not KAFKA_CONFIG[campo]]
+if faltando:
+    raise RuntimeError(
+        f"Faltam configurações do Kafka no .env: {', '.join(faltando)}"
+    )
+
+producer = confluent_kafka.Producer(KAFKA_CONFIG)
 
 def buscar_clima(cidade):
     """

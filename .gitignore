@@ -157,6 +157,12 @@ env/
 venv/
 ENV/
 
+# Pasta da ca
+/kafka_ca
+
+# Protege as credenciais do Streamlit
+.streamlit/secrets.toml
+
 # Spyder project settings
 .spyderproject
 .spyproject
