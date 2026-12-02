@@ -56,7 +56,7 @@ Producer, consumer e dashboard rodam em terminais separados.
 
 ## Limites do dashboard
 
-O dashboard lê no máximo 5.000 eventos por atualização.
+O dashboard mantém no máximo 5.000 eventos por sessão.
 
 ## Stack
 
