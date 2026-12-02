@@ -58,6 +58,8 @@ Producer, consumer e dashboard rodam em terminais separados.
 
 O dashboard mantém no máximo 5.000 eventos por sessão.
 
+Limitação conhecida: cada sessão do dashboard cria um consumer Kafka com grupo próprio, que não é fechado explicitamente. Em um app público, isso pode acumular grupos de consumidores no Aiven.
+
 ## Stack
 
 Apache Kafka · Python · OpenWeather API · Streamlit

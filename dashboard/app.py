@@ -1,4 +1,5 @@
 import json
+import logging
 import os
 import uuid
 from pathlib import Path
@@ -120,7 +121,8 @@ def exibir_painel() -> None:
         ler_novas_mensagens(consumer)
     except Exception as erro:
         st.error(f"Não foi possível conectar ao Kafka: {type(erro).__name__}")
-        st.caption(str(erro))
+        logging.getLogger(__name__).exception("Falha ao conectar ao Kafka")
+        st.caption("Verifique a configuração do Kafka e os logs do servidor.")
         return
 
     eventos = st.session_state["eventos"]
