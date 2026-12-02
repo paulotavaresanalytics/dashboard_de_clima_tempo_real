@@ -12,7 +12,14 @@ class RetryTests(unittest.TestCase):
     def setUp(self):
         spec = importlib.util.spec_from_file_location("clima_candidate", Path(__file__).resolve().parents[1] / "producer" / "producer.py")
         self.module = importlib.util.module_from_spec(spec)
-        with patch.dict(os.environ, {"OPENWEATHER_API_KEY": "TEST_SECRET"}), patch("dotenv.load_dotenv"), patch("confluent_kafka.Producer"):
+        with patch.dict(os.environ, {
+    "OPENWEATHER_API_KEY": "TEST_SECRET",
+    "KAFKA_BOOTSTRAP_SERVERS": "localhost:9092",
+    "KAFKA_SASL_MECHANISM": "SCRAM-SHA-256",
+    "KAFKA_SASL_USERNAME": "test",
+    "KAFKA_SASL_PASSWORD": "test",
+    "KAFKA_CA_LOCATION": "certs/ca.pem",
+}), patch("dotenv.load_dotenv"), patch("confluent_kafka.Producer"):
             spec.loader.exec_module(self.module)
         self.get = patch.object(self.module.requests, "get").start()
         self.sleep = patch.object(self.module.time, "sleep").start()
